@@ -7,7 +7,6 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Iterable, Union
 import re
-from difflib import get_close_matches
 
 from beancount import loader
 from beancount.core import realization
@@ -27,6 +26,7 @@ class HistoryRecord:
     description: str
     normalized: str
     last_date: date | None
+    last_pair: tuple[str, str] | None
     pair_counts: dict[tuple[str, str], int]
 
 
@@ -175,6 +175,19 @@ class BeancountService:
     def history_records(self, user_id: str) -> dict[str, HistoryRecord]:
         return self._build_history_records(user_id)
 
+    def history_record_for_description(
+        self,
+        user_id: str,
+        description: str,
+        *,
+        history: dict[str, HistoryRecord] | None = None,
+    ) -> HistoryRecord | None:
+        records = history if history is not None else self._build_history_records(user_id)
+        if not records:
+            return None
+        normalized = self._normalize_description(description)
+        return records.get(normalized)
+
     def suggest_counter_account(
         self,
         user_id: str,
@@ -184,26 +197,26 @@ class BeancountService:
         min_count: int = 1,
         history: dict[str, HistoryRecord] | None = None,
     ) -> str | None:
-        """Return a historically used counter-account for a similar description."""
+        """Return the most recent counter-account for an exact description match."""
 
         records = history if history is not None else self._build_history_records(user_id)
         if not records:
             return None
 
         normalized = self._normalize_description(description)
-        candidates = self._match_history_keys(normalized, records.keys())
-        if not candidates:
+        record = records.get(normalized)
+        if record is None:
             return None
 
-        ledger_account = ledger_account.strip() if ledger_account else None
-        for key in candidates:
-            record = records.get(key)
-            if record is None:
-                continue
-            pair, pair_count = self._select_top_pair(record, ledger_account)
-            if pair and pair_count >= min_count:
-                _, counter_account = pair
-                return counter_account
+        if record.last_pair:
+            _, counter_account = record.last_pair
+            return counter_account
+
+        pair, pair_count = self._select_top_pair(record)
+        if pair and pair_count >= min_count:
+            _, counter_account = pair
+            return counter_account
+
         return None
 
     def _build_history_records(self, user_id: str) -> dict[str, HistoryRecord]:
@@ -241,6 +254,7 @@ class BeancountService:
                     description=description,
                     normalized=normalized,
                     last_date=entry_date,
+                    last_pair=pair,
                     pair_counts={pair: 1},
                 )
                 continue
@@ -249,20 +263,11 @@ class BeancountService:
             if entry_date and (existing.last_date is None or entry_date >= existing.last_date):
                 existing.last_date = entry_date
                 existing.description = description
+                existing.last_pair = pair
+            elif existing.last_date is None and existing.last_pair is None:
+                existing.last_pair = pair
 
         return records
-
-    @staticmethod
-    def _match_history_keys(query: str, keys: Iterable[str]) -> list[str]:
-        key_list = list(keys)
-        if query in key_list:
-            return [query]
-
-        substring_matches = [key for key in key_list if query in key or key in query]
-        if substring_matches:
-            return substring_matches
-
-        return get_close_matches(query, key_list, n=3, cutoff=0.8)
 
     @staticmethod
     def _select_top_pair(record: HistoryRecord, ledger_account: str | None = None) -> tuple[tuple[str, str] | None, int]:

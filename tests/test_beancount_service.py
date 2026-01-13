@@ -62,7 +62,7 @@ def test_suggest_counter_account_prefers_matching_ledger(service_with_history: B
 
     bank_counter = service_with_history.suggest_counter_account(
         "user",
-        "Coffee Shop latte",
+        "Coffee Shop",
         "Assets:Bank:Checking",
         history=records,
     )
@@ -70,7 +70,7 @@ def test_suggest_counter_account_prefers_matching_ledger(service_with_history: B
 
     cash_counter = service_with_history.suggest_counter_account(
         "user",
-        "Coffee Shop latte",
+        "Coffee Shop",
         "Assets:Cash",
         history=records,
     )
