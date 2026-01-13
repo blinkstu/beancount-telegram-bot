@@ -10,9 +10,6 @@
 2. `mv compose.yml.example compose.yml` and adjust volume paths if needed.
 3. `docker compose up -d`
 
-## Deploy mannualy
-1. `
-
 ## Screenshots
 
 ![alt text](images/SCR-20260113-rxcg.png)
