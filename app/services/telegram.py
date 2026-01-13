@@ -21,6 +21,8 @@ class TelegramService:
         text: str,
         *,
         reply_markup: dict[str, Any] | None = None,
+        parse_mode: str | None = None,
+        disable_web_page_preview: bool | None = None,
     ) -> int | None:
         message_id: int | None = None
         async with httpx.AsyncClient(timeout=30.0) as client:
@@ -28,6 +30,10 @@ class TelegramService:
                 payload: dict[str, Any] = {"chat_id": chat_id, "text": chunk}
                 if reply_markup and index == 0:
                     payload["reply_markup"] = reply_markup
+                if parse_mode:
+                    payload["parse_mode"] = parse_mode
+                if disable_web_page_preview is not None:
+                    payload["disable_web_page_preview"] = disable_web_page_preview
                 response = await client.post(
                     f"{self.base_url}/sendMessage",
                     json=payload,
@@ -90,6 +96,18 @@ class TelegramService:
             payload = response.json()
         if not payload.get("ok", False):
             raise RuntimeError(f"Failed to set webhook: {payload}")
+
+    async def delete_webhook(self, *, drop_pending_updates: bool = False) -> None:
+        payload = {"drop_pending_updates": drop_pending_updates}
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.post(
+                f"{self.base_url}/deleteWebhook",
+                json=payload,
+            )
+            response.raise_for_status()
+            payload = response.json()
+        if not payload.get("ok", False):
+            raise RuntimeError(f"Failed to delete webhook: {payload}")
 
     async def get_updates(
         self,

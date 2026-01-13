@@ -25,11 +25,6 @@ async def healthcheck() -> dict[str, str]:
 
 @router.get("/", response_class=HTMLResponse)
 async def home(request: Request) -> HTMLResponse:
-    settings = get_settings()
-    bot_username = settings.telegram_login_bot_username
-    auth_url = settings.telegram_login_auth_url
-    request_access = settings.telegram_login_request_access or ""
-
     session_user = request.session.get("telegram_user")
     if session_user:
         user_id = str(session_user.get("id")) if session_user.get("id") is not None else None
@@ -52,24 +47,6 @@ async def home(request: Request) -> HTMLResponse:
         """
         return HTMLResponse(content=html)
 
-    if not bot_username or not auth_url:
-        html = """
-        <html>
-            <head><title>Beancount Telegram Bot</title></head>
-            <body>
-                <h1>Beancount Telegram Bot</h1>
-                <p>The Telegram login button is not configured. Please set <code>TELEGRAM_LOGIN_BOT_USERNAME</code> and <code>TELEGRAM_LOGIN_AUTH_URL</code>.</p>
-            </body>
-        </html>
-        """
-        return HTMLResponse(content=html)
-
-    request_access_attr = (
-        f' data-request-access="{escape(request_access)}"'
-        if request_access
-        else ""
-    )
-
     html = f"""
     <html>
         <head>
@@ -78,8 +55,7 @@ async def home(request: Request) -> HTMLResponse:
         </head>
         <body>
             <h1>Beancount Telegram Bot</h1>
-            <p>Sign in with your Telegram account:</p>
-            <script async src="https://telegram.org/js/telegram-widget.js?22" data-telegram-login="{escape(bot_username)}" data-size="large" data-auth-url="{escape(auth_url)}"{request_access_attr} data-userpic="false"></script>
+            <p>Open Telegram and send <code>/start</code> to the bot to receive a one-time login link.</p>
         </body>
     </html>
     """
@@ -130,6 +106,20 @@ async def telegram_auth(request: Request) -> RedirectResponse:
         "photo_url": payload.get("photo_url"),
     }
     request.session["telegram_user"] = session_data
+    return RedirectResponse(url="/", status_code=status.HTTP_302_FOUND)
+
+
+@router.get("/auth/link")
+async def telegram_link_auth(request: Request, token: str) -> RedirectResponse:
+    db = getattr(request.app.state, "db", None)
+    if db is None:
+        raise HTTPException(status_code=500, detail="Database not initialized")
+
+    user_id = await db.consume_login_token(token)
+    if not user_id:
+        raise HTTPException(status_code=400, detail="Invalid or expired login token.")
+
+    request.session["telegram_user"] = {"id": user_id}
     return RedirectResponse(url="/", status_code=status.HTTP_302_FOUND)
 
 

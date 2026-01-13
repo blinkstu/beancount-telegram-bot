@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import secrets
+import time
 from pathlib import Path
 
 import aiosqlite
@@ -63,7 +66,19 @@ class Database:
             )
             """
         )
-        
+
+        await self.connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS login_tokens (
+                token_hash TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                used_at TIMESTAMP
+            )
+            """
+        )
+
         # Add missing columns to existing pending_entries table if they don't exist
         await self._add_column_if_not_exists("pending_entries", "prompt_message_id", "INTEGER")
         await self._add_column_if_not_exists("pending_entries", "error_context", "TEXT")
@@ -85,6 +100,53 @@ class Database:
         if column not in existing_columns:
             await self.connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
             logger.info("Added column %s to table %s", column, table)
+
+    async def create_login_token(self, user_id: str, *, ttl_seconds: int = 600) -> str:
+        for _ in range(3):
+            raw_token = secrets.token_urlsafe(32)
+            token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+            expires_at = int(time.time()) + ttl_seconds
+            try:
+                await self.connection.execute(
+                    """
+                    INSERT INTO login_tokens (token_hash, user_id, expires_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (token_hash, user_id, expires_at),
+                )
+                await self.connection.commit()
+                return raw_token
+            except aiosqlite.IntegrityError:
+                continue
+        raise RuntimeError("Failed to generate a unique login token.")
+
+    async def consume_login_token(self, token: str) -> str | None:
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        cursor = await self.connection.execute(
+            """
+            SELECT user_id, expires_at, used_at
+            FROM login_tokens
+            WHERE token_hash = ?
+            """,
+            (token_hash,),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is None:
+            return None
+
+        user_id, expires_at, used_at = row
+        if used_at is not None:
+            return None
+        if int(expires_at) < int(time.time()):
+            return None
+
+        await self.connection.execute(
+            "UPDATE login_tokens SET used_at = CURRENT_TIMESTAMP WHERE token_hash = ?",
+            (token_hash,),
+        )
+        await self.connection.commit()
+        return str(user_id)
 
     async def log_message(
         self,

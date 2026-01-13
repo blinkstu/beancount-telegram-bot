@@ -5,12 +5,15 @@ import json
 import logging
 import re
 import tempfile
+from html import escape
+from httpx import HTTPStatusError
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from beancount import loader
 
+from ..config import get_settings
 from ..models.telegram import CallbackQuery, Message, Update
 from ..storage.database import Database
 from datetime import date
@@ -107,7 +110,12 @@ class MessageProcessor:
                 current_instruction=instruction,
                 message_row_id=message_row_id,
             )
-            await self.telegram.send_message(chat_id=chat_id, text=response_text)
+            await self.telegram.send_message(
+                chat_id=chat_id,
+                text=response_text,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
             return None
 
         if base_command == "/instruction":
@@ -263,18 +271,27 @@ class MessageProcessor:
                 local_path,
                 note,
             )
-            entries, new_count, skipped = await asyncio.to_thread(
+            preview_rows = await asyncio.to_thread(
+                self.statement_extractor.preview_transactions,
+                statement,
+                user_id,
+                limit=5,
+            )
+            entries, new_count, _skipped = await asyncio.to_thread(
                 self.statement_extractor.generate_entries,
                 statement,
                 user_id,
                 local_path,
             )
+            total_detected = len(statement.transactions)
+            response_lines = [f"Total entries: {total_detected}"]
+            response_lines.extend(
+                f"{row['date']} {row['ledger_account']} {row['counter_account']} {row['amount']}"
+                for row in preview_rows
+            )
+            response_text = "\n".join(response_lines)
 
             if new_count == 0:
-                response_text = (
-                    "No new transactions detected in the uploaded statement. "
-                    f"Skipped {skipped} duplicate or zero-amount entries."
-                )
                 await self.db.update_message_response(message_row_id, response_text)
                 if processing_message_id is not None:
                     await self._send_or_edit_chunked_message(
@@ -286,25 +303,7 @@ class MessageProcessor:
                     await self._send_or_edit_chunked_message(chat_id, None, response_text)
                 return None
 
-            summary_lines = [
-                "Statement extraction ready for confirmation.",
-                f"New transactions detected: {new_count}",
-            ]
-            if skipped:
-                summary_lines.append(f"Skipped {skipped} entries already present in the ledger.")
-            summary = "\n".join(summary_lines)
-            statement_json = statement.model_dump_json(indent=2)
-            entry_preview = "\n\n".join(entries)
-            response_lines = [
-                summary,
-                "",
-                "Generated entries (will be written on approval):",
-                entry_preview,
-                "",
-                "Structured statement JSON:",
-                statement_json,
-            ]
-            response_text = "\n".join(response_lines)
+            summary = response_text
 
             pending_id = await self.db.create_pending_entry(
                 message_row_id=message_row_id,
@@ -444,7 +443,6 @@ class MessageProcessor:
                 response_text = (
                     "Reply to this message to edit your custom instruction:\n"
                     f"{current_instruction}\n\n"
-                    "You can also send `/instruction edit` to get a copyable instruction template."
                 )
             else:
                 response_text = (
@@ -493,18 +491,30 @@ class MessageProcessor:
         current_instruction: str | None,
         message_row_id: int,
     ) -> str:
-        instruction_text = current_instruction or "No custom instruction is set yet."
-        response_text = (
-            "Welcome to the accounting bot!\n"
-            "Send messages like \"I spent 13000 KZT on dinner using KaspiBank\" to generate Beancount entries automatically.\n\n"
-            "Available commands:\n"
-            "• /instruction — View or update your custom instruction\n"
-            "• /instruction edit — Return the instruction text so you can copy and edit it\n"
-            "• /instruction <instruction text> — Set a new instruction\n"
-            "• /instruction reset — Clear the custom instruction\n"
-            "• /accounts — View current ledger accounts and balances\n\n"
-            f"Current instruction:\n{instruction_text}"
-        )
+        settings = get_settings()
+        login_line_html = ""
+        if settings.web_base_url:
+            token = await self.db.create_login_token(user_id, ttl_seconds=600)
+            login_url = f"{settings.web_base_url.rstrip('/')}/auth/link?token={token}"
+            login_line_html = (
+                "Web login (single-use, valid for 10 minutes): "
+                f'<a href="{escape(login_url, quote=True)}">{escape(login_url)}</a>'
+            )
+        else:
+            login_line_html = escape("Web login is not configured. Set WEB_BASE_URL to enable it.")
+
+        plain_lines = [
+            "Welcome to the accounting bot!",
+            'Send messages like "I spent 100 USD on dinner using Card" to generate Beancount entries automatically.',
+            "",
+            "Available commands:",
+            "• /instruction — View or update your custom instruction",
+            "• /accounts — View current ledger accounts and balances",
+            "",
+        ]
+        html_lines = [escape(line) for line in plain_lines]
+        html_lines.append(login_line_html)
+        response_text = "\n".join(html_lines)
         await self.db.update_message_response(message_row_id, response_text)
         return response_text
 
@@ -698,8 +708,28 @@ class MessageProcessor:
                         pending_entry_id=pending_id,
                     )
 
+                if self._is_statement_pending(record):
+                    await self.db.update_pending_entry_status(pending_id, "accepted", str(ledger_path))
+                    await self._clear_callback_buttons(
+                        chat_id,
+                        telegram_message_id,
+                        callback_query,
+                        text=record.get("summary") if isinstance(record.get("summary"), str) else None,
+                    )
+                    await self._safe_answer_callback(callback_query.id, text="✅ Accepted")
+                    return MessageProcessingResult(
+                        user_id=str(record["user_id"]),
+                        chat_id=chat_id,
+                        ledger_path=str(ledger_path),
+                        entries=list(entries),
+                        summary=record.get("summary"),
+                        raw_ai_response={},
+                        status="accepted",
+                        pending_entry_id=pending_id,
+                    )
+
                 summary_text = record.get("summary")
-                response_parts = ["✅ Entry accepted and written to the ledger."]
+                response_parts: list[str] = []
                 if summary_text:
                     response_parts.append(summary_text)
                 response_parts.append("Generated entries:")
@@ -708,6 +738,12 @@ class MessageProcessor:
                 await self.db.update_pending_entry_status(pending_id, "accepted", str(ledger_path))
                 await self.db.update_message_response(record["message_row_id"], response_text)
                 await self._update_callback_message(chat_id, telegram_message_id, callback_query, response_text)
+                await self._clear_callback_buttons(
+                    chat_id,
+                    telegram_message_id,
+                    callback_query,
+                    text=response_text,
+                )
                 await self._safe_answer_callback(callback_query.id, text="✅ Accepted")
                 return MessageProcessingResult(
                     user_id=str(record["user_id"]),
@@ -728,6 +764,12 @@ class MessageProcessor:
             await self.db.update_pending_entry_status(pending_id, "rejected", None)
             await self.db.update_message_response(record["message_row_id"], response_text)
             await self._update_callback_message(chat_id, telegram_message_id, callback_query, response_text)
+            await self._clear_callback_buttons(
+                chat_id,
+                telegram_message_id,
+                callback_query,
+                text=response_text,
+            )
             await self._safe_answer_callback(callback_query.id, text="Rejected")
             self.logger.info("Rejected pending entry %s", pending_id)
             return MessageProcessingResult(
@@ -750,6 +792,70 @@ class MessageProcessor:
             await self._refresh_fava()
         return None
 
+    @staticmethod
+    def _is_statement_pending(record: dict[str, object]) -> bool:
+        summary = record.get("summary")
+        return isinstance(summary, str) and summary.startswith("Total entries:")
+
+    async def _clear_callback_buttons(
+        self,
+        chat_id: int | str,
+        telegram_message_id: int | None,
+        callback_query: CallbackQuery,
+        *,
+        text: str | None = None,
+    ) -> None:
+        target_chat_id = chat_id
+        if callback_query.message is not None:
+            telegram_message_id = callback_query.message.message_id
+            target_chat_id = callback_query.message.chat.id
+        if telegram_message_id is None:
+            return
+        empty_markup = {"inline_keyboard": []}
+        try:
+            await self.telegram.edit_message_reply_markup(target_chat_id, telegram_message_id, reply_markup=empty_markup)
+        except HTTPStatusError as exc:
+            detail = exc.response.text if exc.response is not None else ""
+            if "message is not modified" in detail:
+                return
+            self.logger.warning("Failed to clear callback buttons: %s", exc)
+            fallback_text = text
+            if not fallback_text and callback_query.message is not None:
+                fallback_text = callback_query.message.text
+            if not fallback_text:
+                return
+            try:
+                await self.telegram.edit_message_text(
+                    target_chat_id,
+                    telegram_message_id,
+                    fallback_text,
+                    reply_markup=empty_markup,
+                )
+            except HTTPStatusError as fallback_exc:
+                fallback_detail = fallback_exc.response.text if fallback_exc.response is not None else ""
+                if "message is not modified" not in fallback_detail:
+                    self.logger.warning("Failed to clear callback buttons via text edit: %s", fallback_exc)
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning("Failed to clear callback buttons: %s", exc)
+            fallback_text = text
+            if not fallback_text and callback_query.message is not None:
+                fallback_text = callback_query.message.text
+            if not fallback_text:
+                return
+            try:
+                await self.telegram.edit_message_text(
+                    target_chat_id,
+                    telegram_message_id,
+                    fallback_text,
+                    reply_markup=empty_markup,
+                )
+            except HTTPStatusError as fallback_exc:
+                fallback_detail = fallback_exc.response.text if fallback_exc.response is not None else ""
+                if "message is not modified" not in fallback_detail:
+                    self.logger.warning("Failed to clear callback buttons via text edit: %s", fallback_exc)
+            except Exception as fallback_exc:  # noqa: BLE001
+                self.logger.warning("Failed to clear callback buttons via text edit: %s", fallback_exc)
+
     async def _update_callback_message(
         self,
         chat_id: int | str,
@@ -763,6 +869,10 @@ class MessageProcessor:
             telegram_message_id = callback_query.message.message_id
             target_chat_id = callback_query.message.chat.id
 
+        effective_markup = reply_markup
+        if reply_markup is None:
+            effective_markup = {"inline_keyboard": []}
+
         try:
             if telegram_message_id is None:
                 await self.telegram.send_message(chat_id=target_chat_id, text=text, reply_markup=reply_markup)
@@ -774,14 +884,27 @@ class MessageProcessor:
                         target_chat_id,
                         telegram_message_id,
                         text,
-                        reply_markup=reply_markup,
+                        reply_markup=effective_markup,
                     )
+                    if reply_markup is None:
+                        try:
+                            await self.telegram.edit_message_reply_markup(
+                                target_chat_id,
+                                telegram_message_id,
+                                reply_markup=effective_markup,
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
                     return
                 except Exception:  # noqa: BLE001
                     pass
 
             try:
-                await self.telegram.edit_message_reply_markup(target_chat_id, telegram_message_id, reply_markup=None)
+                await self.telegram.edit_message_reply_markup(
+                    target_chat_id,
+                    telegram_message_id,
+                    reply_markup=effective_markup,
+                )
             except Exception:  # noqa: BLE001
                 pass
             await self.telegram.send_message(chat_id=target_chat_id, text=text, reply_markup=reply_markup)

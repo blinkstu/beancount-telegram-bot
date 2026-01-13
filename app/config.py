@@ -39,6 +39,8 @@ class Settings(BaseModel):
     telegram_login_bot_username: str | None = Field(default=None, alias="TELEGRAM_LOGIN_BOT_USERNAME")
     telegram_login_auth_url: str | None = Field(default=None, alias="TELEGRAM_LOGIN_AUTH_URL")
     telegram_login_request_access: str | None = Field(default=None, alias="TELEGRAM_LOGIN_REQUEST_ACCESS")
+    telegram_drop_pending_updates: bool = Field(default=False, alias="TELEGRAM_DROP_PENDING_UPDATES")
+    web_base_url: str | None = Field(default=None, alias="WEB_BASE_URL")
     session_secret_key: str = Field("change-me", alias="SESSION_SECRET_KEY")
     data_directory: Path = Field(default_factory=_default_data_directory, alias="DATA_DIRECTORY")
     sqlite_path: Path = Field(default_factory=_default_sqlite_path, alias="SQLITE_PATH")

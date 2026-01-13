@@ -10,7 +10,7 @@ from openai import OpenAI
 from pydantic import BaseModel, Field
 
 from ..config import get_settings
-from .beancount_service import BeancountService
+from .beancount_service import BeancountService, HistoryRecord
 
 
 class StatementPeriod(BaseModel):
@@ -112,30 +112,12 @@ class StatementExtractor:
                 skipped += 1
                 continue
 
-            ledger_account = statement_ledger
-            counter_account: str
-            history_record = self.beancount.history_record_for_description(
+            ledger_account, counter_account = self._resolve_accounts_for_transaction(
                 user_id,
-                txn.description,
-                history=history_records,
+                txn,
+                statement_ledger,
+                history_records,
             )
-            if history_record and history_record.last_pair:
-                suggested_ledger, suggested_counter = history_record.last_pair
-                ledger_account = suggested_ledger.strip()
-                counter_account = suggested_counter.strip()
-            else:
-                counter_account = self._resolve_counter_account(ledger_account, txn)
-
-            # Check for duplicates by date and amount only
-            if self.beancount.posting_exists(
-                user_id,
-                ledger_account,
-                ledger_change,
-                statement.currency,
-                date_str=txn.date,
-            ):
-                skipped += 1
-                continue
 
             new_entries.append(
                 self._render_entry(
@@ -151,6 +133,33 @@ class StatementExtractor:
 
         heading = self._render_heading_comment(source)
         return [heading, *new_entries], len(new_entries), skipped
+
+    def preview_transactions(
+        self,
+        statement: BankStatement,
+        user_id: str,
+        *,
+        limit: int = 5,
+    ) -> list[dict[str, str]]:
+        history_records = self.beancount.history_records(user_id)
+        statement_ledger = statement.ledger_account.strip()
+        preview: list[dict[str, str]] = []
+        for txn in statement.transactions[:limit]:
+            ledger_account, counter_account = self._resolve_accounts_for_transaction(
+                user_id,
+                txn,
+                statement_ledger,
+                history_records,
+            )
+            preview.append(
+                {
+                    "date": txn.date,
+                    "ledger_account": ledger_account,
+                    "counter_account": counter_account,
+                    "amount": self._format_decimal(Decimal(str(txn.amount))),
+                }
+            )
+        return preview
 
     def _get_account_context(self, user_id: str) -> tuple[str, list[str]]:
         lines, errors = self.beancount.summarize_accounts(user_id)
@@ -202,6 +211,27 @@ class StatementExtractor:
         raise RuntimeError(
             f"Unsupported statement file type '{statement_path.suffix}'. Use PDF or one of: {', '.join(sorted(self.IMAGE_EXTENSIONS))}."
         )
+
+    def _resolve_accounts_for_transaction(
+        self,
+        user_id: str,
+        txn: Transaction,
+        statement_ledger: str,
+        history_records: dict[str, HistoryRecord],
+    ) -> tuple[str, str]:
+        ledger_account = statement_ledger
+        history_record = self.beancount.history_record_for_description(
+            user_id,
+            txn.description,
+            history=history_records,
+        )
+        if history_record and history_record.last_pair:
+            suggested_ledger, suggested_counter = history_record.last_pair
+            ledger_account = suggested_ledger.strip()
+            counter_account = suggested_counter.strip()
+        else:
+            counter_account = self._resolve_counter_account(ledger_account, txn)
+        return ledger_account, counter_account
 
     def _validate_statement(self, statement: BankStatement, allowed_accounts: list[str]) -> None:
         allowed = set(acc.strip() for acc in allowed_accounts)
